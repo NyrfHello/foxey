@@ -4,7 +4,6 @@ import {
   SlashCommandBuilder,
   type ChatInputCommandInteraction,
 } from 'discord.js';
-import { settings } from '../../../settings.js';
 import { recordPostSent } from '../../../stats.js';
 import {
   buildPostMessage,
@@ -45,14 +44,9 @@ export const postCommand = {
       return;
     }
 
-    const message = buildPostMessage(post);
-
     // Reply through the interaction (not channel.send), so it works even
     // when the app was installed to a user account and is not in the server.
-    await interaction.editReply(
-      `Posted **${post.title}** from r/${post.subreddit} (one of ${settings.subreddits.length} subreddits).`
-    );
-    await interaction.followUp(message);
+    await interaction.editReply(buildPostMessage(post));
     rememberLastPost(post, interaction.channelId);
     recordPostSent();
   },

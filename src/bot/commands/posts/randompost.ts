@@ -45,14 +45,9 @@ export async function sendRandomSubredditPost(
     return;
   }
 
-  const message = buildPostMessage(post);
-
   // Reply through the interaction so it works in servers, bot DMs, and
   // group DMs even when the app is installed to a user account.
-  await interaction.editReply(
-    `Posted **${post.title}** from r/${post.subreddit}.`
-  );
-  await interaction.followUp(message);
+  await interaction.editReply(buildPostMessage(post));
   rememberLastPost(post, interaction.channelId);
   recordPostSent();
 }

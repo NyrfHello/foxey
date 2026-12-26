@@ -3,9 +3,11 @@ import {
   type Interaction,
   type InteractionReplyOptions,
 } from 'discord.js';
+import { handleDeleteCardButton } from '../../poster.js';
 import { recordCommandUse, recordError } from '../../stats.js';
 import { commandMap } from '../commands/index.js';
 import { handleHelpButton } from '../commands/info/help.js';
+import { handleShuffleButton } from '../commands/posts/shuffle.js';
 import { logger } from '../../utils/logger.js';
 
 /**
@@ -31,7 +33,7 @@ function isExpiredInteractionError(error: unknown): boolean {
 export async function handleInteractionCreate(
   interaction: Interaction
 ): Promise<void> {
-  // Handle the previous/next buttons on the /help message.
+  // Handle buttons on /help and post cards.
   if (interaction.isButton()) {
     if (interaction.customId.startsWith('help:')) {
       try {
@@ -41,6 +43,35 @@ export async function handleInteractionCreate(
           logger.error('Help button failed', error);
         }
       }
+      return;
+    }
+
+    if (interaction.customId.startsWith('shuffle:')) {
+      try {
+        await handleShuffleButton(interaction);
+      } catch (error) {
+        if (!isExpiredInteractionError(error)) {
+          logger.error('Shuffle button failed', error);
+          recordError('Shuffle button failed');
+          if (interaction.deferred && !interaction.replied) {
+            await interaction
+              .editReply('Something went wrong while shuffling.')
+              .catch(() => {});
+          }
+        }
+      }
+      return;
+    }
+    if (interaction.customId === 'card:delete') {
+      try {
+        await handleDeleteCardButton(interaction);
+      } catch (error) {
+        if (!isExpiredInteractionError(error)) {
+          logger.error('Delete card button failed', error);
+          recordError('Delete card button failed');
+        }
+      }
+      return;
     }
     return;
   }

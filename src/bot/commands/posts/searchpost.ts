@@ -73,12 +73,7 @@ export const searchPostCommand = {
       return;
     }
 
-    const message = buildPostMessage(post);
-
-    await interaction.editReply(
-      `Posted **${post.title}** from r/${post.subreddit}.`
-    );
-    await interaction.followUp(message);
+    await interaction.editReply(buildPostMessage(post));
     rememberLastPost(post, interaction.channelId);
     recordPostSent();
   },

@@ -2,6 +2,7 @@ import {
   ApplicationIntegrationType,
   InteractionContextType,
   SlashCommandBuilder,
+  type ButtonInteraction,
   type ChatInputCommandInteraction,
 } from 'discord.js';
 import {
@@ -11,6 +12,35 @@ import {
   rememberLastPost,
 } from '../../../poster.js';
 import { recordPostSent } from '../../../stats.js';
+
+/** Handles the Shuffle button accessory on a post card. */
+export async function handleShuffleButton(
+  interaction: ButtonInteraction
+): Promise<void> {
+  const match = /^shuffle:([A-Za-z0-9_]{1,32}):([A-Za-z0-9]{1,16})$/.exec(
+    interaction.customId
+  );
+
+  if (!match) {
+    return;
+  }
+
+  const [, subreddit, previousPostId] = match;
+  await interaction.deferReply();
+
+  const post = await fetchRandomPost(subreddit, previousPostId);
+
+  if (!post) {
+    await interaction.editReply(
+      `Could not find another image post in r/${subreddit}.`
+    );
+    return;
+  }
+
+  await interaction.editReply(buildPostMessage(post));
+  rememberLastPost(post, interaction.channelId);
+  recordPostSent();
+}
 
 /**
  * /shuffle
@@ -51,12 +81,7 @@ export const shuffleCommand = {
       return;
     }
 
-    const message = buildPostMessage(post);
-
-    await interaction.editReply(
-      `Posted another post from r/${post.subreddit}: **${post.title}**.`
-    );
-    await interaction.followUp(message);
+    await interaction.editReply(buildPostMessage(post));
     rememberLastPost(post, interaction.channelId);
     recordPostSent();
   },

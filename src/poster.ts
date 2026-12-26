@@ -1,10 +1,18 @@
 import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelType,
   Client,
   ContainerBuilder,
   escapeMarkdown,
   MediaGalleryBuilder,
   MessageFlags,
+  PermissionFlagsBits,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
   TextDisplayBuilder,
+  type ButtonInteraction,
   type SendableChannels,
 } from 'discord.js';
 import { settings } from './settings.js';
@@ -91,7 +99,37 @@ export interface PostMessagePayload {
   components: ContainerBuilder[];
 }
 
-/** Builds the visual card (orange container + text + media gallery). */
+const MAX_BUTTON_URL_LENGTH = 512;
+
+/** Formats upvote counts compactly (e.g. 1420 -> "1.4k", 1500000 -> "1.5M"). */
+function formatUpvotes(count: number): string {
+  const safe = Number.isFinite(count) ? Math.trunc(count) : 0;
+  const abs = Math.abs(safe);
+
+  if (abs >= 1_000_000) {
+    return `${(safe / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
+  }
+
+  if (abs >= 1_000) {
+    const thousands = Math.round(safe / 100) / 10;
+    if (Math.abs(thousands) >= 1_000) {
+      return `${(thousands / 1_000).toFixed(1).replace(/\.0$/, '')}M`;
+    }
+    return `${thousands.toFixed(1).replace(/\.0$/, '')}k`;
+  }
+
+  return String(safe);
+}
+
+function isValidHttpUrl(url: string): boolean {
+  return (
+    url.length > 0 &&
+    url.length <= MAX_BUTTON_URL_LENGTH &&
+    (url.startsWith('https://') || url.startsWith('http://'))
+  );
+}
+
+/** Builds the visual card (orange container + text + media gallery + controls). */
 function buildPostCard(
   post: RedditPost,
   mediaUrl: string | null
@@ -104,7 +142,7 @@ function buildPostCard(
     .replace(/\]/g, '\\]');
 
   container.addTextDisplayComponents(
-    new TextDisplayBuilder().setContent(`## [${title}](${post.permalink})`)
+    new TextDisplayBuilder().setContent(`### [${title}](${post.permalink})`)
   );
 
   if (mediaUrl) {
@@ -117,13 +155,102 @@ function buildPostCard(
     );
   }
 
+  const subredditUrl = `https://www.reddit.com/r/${encodeURIComponent(post.subreddit)}`;
+  const subredditText = `[r/${post.subreddit}](${subredditUrl})`;
+  const authorText = /^[A-Za-z0-9_-]+$/.test(post.author)
+    ? `[u/${post.author}](https://www.reddit.com/user/${encodeURIComponent(post.author)})`
+    : `u/${escapeMarkdown(post.author || '[deleted]')}`;
+
+  container.addSeparatorComponents(
+    new SeparatorBuilder()
+      .setDivider(true)
+      .setSpacing(SeparatorSpacingSize.Small)
+  );
+
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
-      `-# r/${post.subreddit} • u/${post.author} • ${post.upvotes} upvotes`
+      `-# ${subredditText} • ${authorText} • ${formatUpvotes(post.upvotes)} upvotes`
     )
   );
 
+  const buttons: ButtonBuilder[] = [
+    new ButtonBuilder()
+      .setCustomId(`shuffle:${post.subreddit}:${post.id}`)
+      .setEmoji('🔀')
+      .setStyle(ButtonStyle.Secondary),
+  ];
+
+  if (isValidHttpUrl(post.permalink)) {
+    buttons.push(
+      new ButtonBuilder()
+        .setLabel('Open post')
+        .setURL(post.permalink)
+        .setStyle(ButtonStyle.Link)
+    );
+  }
+
+  if (mediaUrl && isValidHttpUrl(mediaUrl)) {
+    buttons.push(
+      new ButtonBuilder()
+        .setLabel('Image')
+        .setURL(mediaUrl)
+        .setStyle(ButtonStyle.Link)
+    );
+  }
+
+  buttons.push(
+    new ButtonBuilder()
+      .setCustomId('card:delete')
+      .setEmoji('🗑️')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  container.addActionRowComponents(
+    new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons)
+  );
+
   return container;
+}
+
+/** Handles the Delete button on a post card (requester or server mod only). */
+export async function handleDeleteCardButton(
+  interaction: ButtonInteraction
+): Promise<void> {
+  if (interaction.customId !== 'card:delete') {
+    return;
+  }
+
+  const ownerId = interaction.message.interactionMetadata?.user.id;
+  const isOwner = Boolean(ownerId && ownerId === interaction.user.id);
+  const isMod = Boolean(
+    interaction.inGuild() &&
+      interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages)
+  );
+  const isAdmin = Boolean(
+    interaction.inGuild() &&
+      interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)
+  );
+  const isDirectDm = interaction.channel?.type === ChannelType.DM && !ownerId;
+
+  if (!isOwner && !isMod && !isAdmin && !isDirectDm) {
+    await interaction.reply({
+      content:
+        'Only the person who requested this post or a moderator can delete it.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  await interaction.deferUpdate();
+
+  try {
+    await interaction.message.delete();
+  } catch {
+    await interaction.followUp({
+      content: 'Could not delete this card here.',
+      flags: MessageFlags.Ephemeral,
+    });
+  }
 }
 
 /** Builds the message for a post: its image in the orange card. */
