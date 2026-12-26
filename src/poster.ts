@@ -2,14 +2,11 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  ChannelType,
   Client,
   ContainerBuilder,
   escapeMarkdown,
-  InteractionContextType,
   MediaGalleryBuilder,
   MessageFlags,
-  PermissionFlagsBits,
   Routes,
   SeparatorBuilder,
   SeparatorSpacingSize,
@@ -210,34 +207,11 @@ function buildPostCard(
   return container;
 }
 
-/** Handles the Delete button on a post card (requester or server mod only). */
+/** Handles the Delete button on a post card (anyone who can click it). */
 export async function handleDeleteCardButton(
   interaction: ButtonInteraction
 ): Promise<void> {
   if (interaction.customId !== 'card:delete') {
-    return;
-  }
-
-  const ownerId = interaction.message.interactionMetadata?.user.id;
-  const isOwner = Boolean(ownerId && ownerId === interaction.user.id);
-  const isMod = Boolean(
-    interaction.inGuild() &&
-      interaction.memberPermissions?.has(PermissionFlagsBits.ManageMessages)
-  );
-  const isAdmin = Boolean(
-    interaction.inGuild() &&
-      interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)
-  );
-  const isDirectDm =
-    interaction.context === InteractionContextType.BotDM ||
-    interaction.channel?.type === ChannelType.DM;
-
-  if (!isOwner && !isMod && !isAdmin && !isDirectDm) {
-    await interaction.reply({
-      content:
-        'Only the person who requested this post or a moderator can delete it.',
-      flags: MessageFlags.Ephemeral,
-    });
     return;
   }
 
