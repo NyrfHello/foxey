@@ -6,9 +6,11 @@ import {
   Client,
   ContainerBuilder,
   escapeMarkdown,
+  InteractionContextType,
   MediaGalleryBuilder,
   MessageFlags,
   PermissionFlagsBits,
+  Routes,
   SeparatorBuilder,
   SeparatorSpacingSize,
   TextDisplayBuilder,
@@ -17,6 +19,7 @@ import {
 } from 'discord.js';
 import { settings } from './settings.js';
 import { recordPostSent } from './stats.js';
+import { logger } from './utils/logger.js';
 import {
   getRandomPost,
   searchRandomPost,
@@ -230,7 +233,9 @@ export async function handleDeleteCardButton(
     interaction.inGuild() &&
       interaction.memberPermissions?.has(PermissionFlagsBits.ManageGuild)
   );
-  const isDirectDm = interaction.channel?.type === ChannelType.DM && !ownerId;
+  const isDirectDm =
+    interaction.context === InteractionContextType.BotDM ||
+    interaction.channel?.type === ChannelType.DM;
 
   if (!isOwner && !isMod && !isAdmin && !isDirectDm) {
     await interaction.reply({
@@ -243,13 +248,24 @@ export async function handleDeleteCardButton(
 
   await interaction.deferUpdate();
 
+  // Prefer the interaction webhook (works in uncached DMs, group DMs, and
+  // user-installed servers where message.delete() fails with ChannelNotCached
+  // or Missing Access), then fall back to the channel REST route.
   try {
-    await interaction.message.delete();
-  } catch {
-    await interaction.followUp({
-      content: 'Could not delete this card here.',
-      flags: MessageFlags.Ephemeral,
-    });
+    await interaction.deleteReply();
+  } catch (webhookError) {
+    try {
+      await interaction.client.rest.delete(
+        Routes.channelMessage(interaction.channelId, interaction.message.id)
+      );
+    } catch (channelError) {
+      logger.error('Could not delete card message via webhook', webhookError);
+      logger.error('Could not delete card message via channel', channelError);
+      await interaction.followUp({
+        content: 'Could not delete this card here.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
   }
 }
 
