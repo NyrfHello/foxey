@@ -62,4 +62,7 @@ export const config = {
   postCron: process.env.POST_CRON?.trim() || '0 */6 * * *',
   timezone: parseTimezone(process.env.TIMEZONE),
   statusText: process.env.BOT_STATUS?.trim() || 'browsing reddit',
+  // Optional: Pixiv PHPSESSID cookie from an account with R-18 viewing enabled.
+  // Never sent to image CDN hosts or logged.
+  pixivSessionId: process.env.PIXIV_PHPSESSID?.trim() || '',
 };

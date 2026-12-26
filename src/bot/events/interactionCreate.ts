@@ -7,6 +7,7 @@ import { handleDeleteCardButton } from '../../poster.js';
 import { recordCommandUse, recordError } from '../../stats.js';
 import { commandMap } from '../commands/index.js';
 import { handleHelpButton } from '../commands/info/help.js';
+import { handlePixivShuffleButton } from '../commands/posts/p.js';
 import { handleShuffleButton } from '../commands/posts/shuffle.js';
 import { logger } from '../../utils/logger.js';
 
@@ -62,6 +63,23 @@ export async function handleInteractionCreate(
       }
       return;
     }
+    if (interaction.customId.startsWith('pixiv:')) {
+      try {
+        await handlePixivShuffleButton(interaction);
+      } catch (error) {
+        if (!isExpiredInteractionError(error)) {
+          logger.error('Pixiv shuffle button failed', error);
+          recordError('Pixiv shuffle button failed');
+          if (interaction.deferred && !interaction.replied) {
+            await interaction
+              .editReply('Something went wrong while shuffling.')
+              .catch(() => {});
+          }
+        }
+      }
+      return;
+    }
+
     if (interaction.customId === 'card:delete') {
       try {
         await handleDeleteCardButton(interaction);

@@ -1,5 +1,6 @@
 import {
   ActionRowBuilder,
+  AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
   Client,
@@ -14,6 +15,7 @@ import {
   type ButtonInteraction,
   type SendableChannels,
 } from 'discord.js';
+import type { PixivPost } from './pixiv.js';
 import { settings } from './settings.js';
 import { recordPostSent } from './stats.js';
 import { logger } from './utils/logger.js';
@@ -236,6 +238,94 @@ export async function handleDeleteCardButton(
       });
     }
   }
+}
+
+export interface PixivMessagePayload {
+  flags: MessageFlags.IsComponentsV2;
+  components: ContainerBuilder[];
+  files: AttachmentBuilder[];
+}
+
+/** Builds a Pixiv Components V2 card with the image attached directly. */
+export function buildPixivMessage(
+  post: PixivPost,
+  query: string
+): PixivMessagePayload {
+  const container = new ContainerBuilder().setAccentColor(0x0096fa); // Pixiv blue
+
+  const title = escapeMarkdown(post.title.slice(0, 250))
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(`### [${title}](${post.permalink})`)
+  );
+
+  container.addMediaGalleryComponents(
+    new MediaGalleryBuilder().addItems((item) =>
+      item
+        .setURL(`attachment://${post.filename}`)
+        .setDescription(post.title.slice(0, 1024))
+    )
+  );
+
+  const safeAuthor = escapeMarkdown(post.author.slice(0, 80))
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
+  const authorText = /^[0-9]+$/.test(post.authorId)
+    ? `[${safeAuthor}](https://www.pixiv.net/users/${post.authorId})`
+    : safeAuthor;
+
+  container.addSeparatorComponents(
+    new SeparatorBuilder()
+      .setDivider(true)
+      .setSpacing(SeparatorSpacingSize.Small)
+  );
+
+  const ratingBadge = post.isNsfw ? '18+ • ' : '';
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(
+      `-# Pixiv • ${ratingBadge}${authorText} • ${formatUpvotes(post.likes)} likes • ${formatUpvotes(post.bookmarks)} bookmarks`
+    )
+  );
+
+  const buttons: ButtonBuilder[] = [];
+  const shuffleId = `pixiv:${post.id}:${query.trim()}`;
+  if (shuffleId.length <= 100) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(shuffleId)
+        .setEmoji('🔀')
+        .setStyle(ButtonStyle.Secondary)
+    );
+  }
+
+  if (isValidHttpUrl(post.permalink)) {
+    buttons.push(
+      new ButtonBuilder()
+        .setLabel('Open on Pixiv')
+        .setURL(post.permalink)
+        .setStyle(ButtonStyle.Link)
+    );
+  }
+
+  buttons.push(
+    new ButtonBuilder()
+      .setCustomId('card:delete')
+      .setEmoji('🗑️')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  container.addActionRowComponents(
+    new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons)
+  );
+
+  return {
+    flags: MessageFlags.IsComponentsV2,
+    components: [container],
+    files: [new AttachmentBuilder(post.imageBuffer, { name: post.filename })],
+  };
 }
 
 /** Builds the message for a post: its image in the orange card. */

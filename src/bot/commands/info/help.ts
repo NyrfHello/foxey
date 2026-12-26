@@ -18,6 +18,7 @@ const commandDetails: Record<string, string> = {
   randompost:
     '`/randompost subreddit:<name>` — sends a random still-image post from any subreddit. Example: `/randompost subreddit:aww` or `r/aww`.',
   r: '`/r subreddit:<name>` — short alias for `/randompost`.',
+  p: '`/p query:<character>` — sends a random Pixiv artwork matching a character or tag (includes 18+ when `PIXIV_PHPSESSID` is configured).',
   randomfrom:
     '`/randomfrom subreddit:<name>` — same as `/randompost`, for a chosen subreddit.',
   searchpost:
@@ -89,6 +90,7 @@ const HELP_PAGES: string[] = [
     '`/post` — send a random post from a configured subreddit',
     '`/randompost subreddit:<name>` — send a random post from any subreddit',
     '`/r subreddit:<name>` — short alias for `/randompost`',
+    '`/p query:<character>` — random Pixiv illustration',
     '`/randomfrom subreddit:<name>` — same as `/randompost`',
     '`/searchpost subreddit:<name> keyword:<text>` — random matching post',
     '`/postfrom subreddit:<one> subreddit2:<two> ...` — pick from up to 5',

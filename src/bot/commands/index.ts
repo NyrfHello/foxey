@@ -6,6 +6,7 @@ import type {
 
 // Posting commands
 import { lastPostCommand } from './posts/lastpost.js';
+import { pCommand } from './posts/p.js';
 import { postCommand } from './posts/post.js';
 import { postFromCommand } from './posts/postfrom.js';
 import { postIdCommand } from './posts/postid.js';
@@ -74,6 +75,7 @@ export const commands: Command[] = [
   randomPostCommand,
   randomFromCommand,
   rCommand,
+  pCommand,
   searchPostCommand,
   postFromCommand,
   shuffleCommand,
