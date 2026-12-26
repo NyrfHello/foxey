@@ -73,11 +73,6 @@ export function getLastPost(channelId: string | null): LastPostEntry | null {
   return lastPostOverall;
 }
 
-/** Picks one random item from an array. */
-function pickRandom<T>(items: T[]): T {
-  return items[Math.floor(Math.random() * items.length)];
-}
-
 /** Adds a post ID to the "already posted" list and keeps the list small. */
 function rememberPost(postId: string): void {
   recentPostIds.add(postId);
@@ -301,10 +296,7 @@ export async function fetchRandomPost(
   subreddit: string,
   avoidPostId?: string
 ): Promise<RedditPost | null> {
-  const excludedIds = avoidPostId
-    ? new Set([...recentPostIds, avoidPostId])
-    : recentPostIds;
-  const post = await getRandomPost(subreddit, excludedIds);
+  const post = await getRandomPost(subreddit, recentPostIds, avoidPostId);
 
   if (!post) {
     return null;
@@ -336,9 +328,23 @@ export async function previewRandomPost(
   return getRandomPost(subreddit, recentPostIds);
 }
 
-/** Fetches a random post from a random configured subreddit. */
+/** Fetches a random post from the configured subreddits, trying each in random order. */
 export async function fetchConfiguredRandomPost(): Promise<RedditPost | null> {
-  return fetchRandomPost(pickRandom(settings.subreddits));
+  const pool = [...settings.subreddits];
+
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+
+  for (const subreddit of pool) {
+    const post = await fetchRandomPost(subreddit);
+    if (post) {
+      return post;
+    }
+  }
+
+  return null;
 }
 
 /**

@@ -1,5 +1,15 @@
+import { setDefaultResultOrder } from 'node:dns';
+import { Agent, fetch as undiciFetch } from 'undici';
 import { recordPostFetchFailure } from './stats.js';
 import { logger } from './utils/logger.js';
+
+// Prefer IPv4 on networks where IPv6 stalls, and allow enough time for
+// Happy Eyeballs to complete slower mobile/ISP handshakes.
+setDefaultResultOrder('ipv4first');
+const apiDispatcher = new Agent({
+  autoSelectFamily: true,
+  autoSelectFamilyAttemptTimeout: 1000,
+});
 
 /**
  * A Reddit post, trimmed down to only the fields the bot needs.
@@ -47,14 +57,34 @@ const MAX_POSTS_TO_SEARCH = 1000;
 const SEARCH_FIELDS =
   'id,title,author,subreddit,url,post_hint,score,created_utc';
 
-/** How many times to retry when the archive API has a network problem. */
-const MAX_TRIES = 3;
+/** How many times to retry when an upstream API has a transient error. */
+const MAX_TRIES = 2;
 
 /** Request timeout for upstream post APIs. */
 const API_TIMEOUT_MS = 10_000;
 
 /** Maximum legitimate redirects to follow before aborting. */
 const MAX_REDIRECTS = 5;
+
+/** Skip Arctic Shift for this long after it fails so requests stay snappy. */
+const ARCTIC_SHIFT_COOLDOWN_MS = 10 * 60 * 1000;
+let arcticShiftCooldownUntil = 0;
+
+function isArcticShiftCoolingDown(): boolean {
+  return Date.now() < arcticShiftCooldownUntil;
+}
+
+function markArcticShiftDown(): void {
+  const alreadyCoolingDown = isArcticShiftCoolingDown();
+  arcticShiftCooldownUntil = Date.now() + ARCTIC_SHIFT_COOLDOWN_MS;
+  if (!alreadyCoolingDown) {
+    logger.info('Arctic Shift unavailable; using meme-api.com for 10m');
+  }
+}
+
+function markArcticShiftUp(): void {
+  arcticShiftCooldownUntil = 0;
+}
 
 // Identify the bot to the API. Change the username part if you like.
 const USER_AGENT = 'foxey-discord-bot/1.0 (by /u/your_reddit_name)';
@@ -63,7 +93,7 @@ const IMAGE_EXTENSION = /\.(jpg|jpeg|png|webp)(\?.*)?$/i;
 const GIF_EXTENSION = /\.gif(\?.*)?$/i;
 
 /** How long to wait when checking whether an image link still works. */
-const IMAGE_CHECK_TIMEOUT_MS = 10_000;
+const IMAGE_CHECK_TIMEOUT_MS = 5_000;
 
 /** How many random image links to test before giving up. */
 const MAX_IMAGE_CHECKS = 10;
@@ -82,7 +112,7 @@ function sleep(ms: number): Promise<void> {
  */
 async function isImageAvailable(url: string): Promise<boolean> {
   try {
-    const response = await fetch(url, {
+    const response = await undiciFetch(url, {
       method: 'GET',
       headers: {
         'User-Agent': USER_AGENT,
@@ -90,6 +120,7 @@ async function isImageAvailable(url: string): Promise<boolean> {
       },
       redirect: 'follow',
       signal: AbortSignal.timeout(IMAGE_CHECK_TIMEOUT_MS),
+      dispatcher: apiDispatcher,
     });
 
     const contentType = (
@@ -134,10 +165,11 @@ async function fetchJsonWithRedirects(url: string): Promise<any> {
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     visited.add(currentUrl);
 
-    const response = await fetch(currentUrl, {
+    const response = await undiciFetch(currentUrl, {
       headers: { 'User-Agent': USER_AGENT },
       redirect: 'manual',
       signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      dispatcher: apiDispatcher,
     });
 
     if (response.status >= 300 && response.status < 400) {
@@ -169,6 +201,12 @@ async function fetchJsonWithRedirects(url: string): Promise<any> {
     }
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      if (response.status >= 400 && response.status < 500 && response.status !== 429) {
+        throw new NonRetryableError(
+          `Arctic Shift responded with ${response.status}`
+        );
+      }
       throw new Error(`Arctic Shift responded with ${response.status}`);
     }
 
@@ -204,7 +242,7 @@ async function fetchArcticShift(url: string): Promise<any> {
 
       if (attempt < MAX_TRIES) {
         // Small pause before retrying, so we don't hammer the API.
-        await sleep(1000);
+        await sleep(500);
       }
     }
   }
@@ -217,18 +255,28 @@ async function fetchMemeApiPosts(subreddit: string): Promise<any[]> {
   const url = `${MEME_API_URL}/${encodeURIComponent(subreddit)}/${MEME_API_COUNT}`;
   let lastError: unknown;
 
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
     try {
-      const response = await fetch(url, {
+      const response = await undiciFetch(url, {
         headers: { 'User-Agent': USER_AGENT },
         signal: AbortSignal.timeout(API_TIMEOUT_MS),
+        dispatcher: apiDispatcher,
       });
 
-      if (response.status === 404) {
+      // meme-api returns 400 when a subreddit has no image posts (or does not
+      // exist in some cases), 403 for restricted/private subreddits, and 404
+      // when missing — none of those are transient fetch errors.
+      if (
+        response.status === 400 ||
+        response.status === 403 ||
+        response.status === 404
+      ) {
+        await response.body?.cancel().catch(() => {});
         return [];
       }
 
       if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
         throw new Error(`meme-api responded with ${response.status}`);
       }
 
@@ -264,7 +312,7 @@ async function fetchMemeApiPosts(subreddit: string): Promise<any[]> {
       return posts;
     } catch (error) {
       lastError = error;
-      if (attempt < 2) {
+      if (attempt < MAX_TRIES) {
         await sleep(500);
       }
     }
@@ -414,26 +462,60 @@ export async function checkArchiveHealth(): Promise<{
   const startedAt = Date.now();
 
   try {
-    const response = await fetch(
+    const response = await undiciFetch(
       `${ARCTIC_SHIFT_URL}?subreddit=aww&limit=1&fields=id`,
       {
         headers: { 'User-Agent': USER_AGENT },
+        redirect: 'manual',
         signal: AbortSignal.timeout(6000),
+        dispatcher: apiDispatcher,
       }
     );
 
     if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
       return { ok: false, latencyMs: Date.now() - startedAt };
     }
 
     const json: any = await response.json();
+    const ok = Array.isArray(json.data);
+    if (ok) {
+      markArcticShiftUp();
+    }
     return {
-      ok: Array.isArray(json.data),
+      ok,
       latencyMs: Date.now() - startedAt,
     };
   } catch {
     return { ok: false, latencyMs: Date.now() - startedAt };
   }
+}
+
+/** Fetches raw posts from Arctic Shift (when not cooling down), falling back to meme-api.com. */
+async function fetchPostsWithFallback(
+  subreddit: string,
+  fullArchive: boolean
+): Promise<any[]> {
+  if (!isArcticShiftCoolingDown()) {
+    try {
+      let posts: any[];
+      if (fullArchive) {
+        posts = await fetchRecentPosts(subreddit);
+      } else {
+        const json = await fetchArcticShift(
+          `${ARCTIC_SHIFT_URL}?subreddit=${encodeURIComponent(subreddit)}` +
+            `&limit=${POSTS_PER_REQUEST}&sort=desc&fields=${SEARCH_FIELDS}`
+        );
+        posts = Array.isArray(json.data) ? json.data : [];
+      }
+      markArcticShiftUp();
+      return posts;
+    } catch {
+      markArcticShiftDown();
+    }
+  }
+
+  return fetchMemeApiPosts(subreddit);
 }
 
 /** Checks whether a subreddit has recent image posts in the archive (or fallback API). */
@@ -443,19 +525,10 @@ export async function getSubredditSummary(
   let rawPosts: any[];
 
   try {
-    const json = await fetchArcticShift(
-      `${ARCTIC_SHIFT_URL}?subreddit=${encodeURIComponent(subreddit)}` +
-        `&limit=${POSTS_PER_REQUEST}&sort=desc&fields=${SEARCH_FIELDS}`
-    );
-    rawPosts = Array.isArray(json.data) ? json.data : [];
-  } catch {
-    try {
-      logger.info('Arctic Shift unavailable; falling back to meme-api.com');
-      rawPosts = await fetchMemeApiPosts(subreddit);
-    } catch (error) {
-      logger.error('Could not fetch subreddit info', error);
-      return null;
-    }
+    rawPosts = await fetchPostsWithFallback(subreddit, false);
+  } catch (error) {
+    logger.error('Could not fetch subreddit info', error);
+    return null;
   }
 
   const imagePosts = rawPosts
@@ -471,6 +544,7 @@ export async function getPostById(id: string): Promise<RedditPost | null> {
     const json = await fetchArcticShift(
       `${ARCTIC_SHIFT_BY_ID_URL}?ids=${encodeURIComponent(id)}`
     );
+    markArcticShiftUp();
     const raw = Array.isArray(json.data) ? json.data[0] : null;
     const post = raw ? toRedditPost(raw) : null;
 
@@ -489,28 +563,24 @@ export async function getPostById(id: string): Promise<RedditPost | null> {
 async function getRandomPostMatching(
   subreddit: string,
   recentPostIds: Set<string>,
-  titleIncludes: string | null = null
+  titleIncludes: string | null = null,
+  avoidPostId?: string
 ): Promise<RedditPost | null> {
   let rawPosts: any[];
 
   try {
-    rawPosts = await fetchRecentPosts(subreddit);
-  } catch {
-    try {
-      logger.info('Arctic Shift unavailable; falling back to meme-api.com');
-      rawPosts = await fetchMemeApiPosts(subreddit);
-    } catch (error) {
-      logger.error('Could not fetch posts', error);
-      recordPostFetchFailure();
-      return null;
-    }
+    rawPosts = await fetchPostsWithFallback(subreddit, true);
+  } catch (error) {
+    logger.error('Could not fetch posts', error);
+    recordPostFetchFailure();
+    return null;
   }
 
-  const candidates = rawPosts
+  const matching = rawPosts
     .map(toRedditPost)
     .filter((post): post is RedditPost => {
       if (!post) return false;
-      if (recentPostIds.has(post.id)) return false;
+      if (avoidPostId && post.id === avoidPostId) return false;
       if (
         titleIncludes &&
         !post.title.toLowerCase().includes(titleIncludes)
@@ -520,13 +590,20 @@ async function getRandomPostMatching(
       return true;
     });
 
-  if (candidates.length === 0) {
+  if (matching.length === 0) {
     return null;
   }
 
-  const postsToTry = shuffle(candidates).slice(0, MAX_IMAGE_CHECKS);
+  // Prefer unseen posts first; if a small fallback pool has been exhausted,
+  // allow older seen posts (still excluding avoidPostId on shuffle).
+  const fresh = matching.filter((post) => !recentPostIds.has(post.id));
+  const stale = matching.filter((post) => recentPostIds.has(post.id));
+  const ordered = [...shuffle(fresh), ...shuffle(stale)].slice(
+    0,
+    MAX_IMAGE_CHECKS
+  );
 
-  for (const post of postsToTry) {
+  for (const post of ordered) {
     if (await isImageAvailable(post.imageUrl)) {
       return post;
     }
@@ -539,18 +616,19 @@ async function getRandomPostMatching(
  * Gets one random image post from a subreddit that was not posted recently.
  *
  * How it works:
- *   1. download up to 1000 recent posts (10 pages) from the subreddit
- *   2. throw away posts without a still image (GIFs and videos are skipped)
- *      and posts we already sent
- *   3. try up to 10 of the remaining posts in random order, checking that
- *      each image link still works (some archived links are dead)
- *   4. return the first working post, or null if none work
+ *   1. download recent posts (up to 1000 from Arctic Shift, or up to 50 from
+ *      meme-api.com when Arctic Shift is unavailable)
+ *   2. filter to still images (no GIFs/videos) and exclude avoidPostId
+ *   3. prefer posts not in recentPostIds, falling back to older posts if the
+ *      pool is small
+ *   4. try up to 10 candidates in order, checking each image link still works
  */
 export async function getRandomPost(
   subreddit: string,
-  recentPostIds: Set<string>
+  recentPostIds: Set<string>,
+  avoidPostId?: string
 ): Promise<RedditPost | null> {
-  return getRandomPostMatching(subreddit, recentPostIds);
+  return getRandomPostMatching(subreddit, recentPostIds, null, avoidPostId);
 }
 
 /** Gets a random still-image post whose title includes the keyword. */
