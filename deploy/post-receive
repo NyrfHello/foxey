@@ -1,0 +1,118 @@
+#!/bin/sh
+set -eu
+
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+umask 002
+
+BOT_NAME="foxy"
+BOT_GROUP="foxy-ops"
+BASE_DIR="/srv/$BOT_NAME"
+BARE_REPO="$BASE_DIR/bare.git"
+WORK_TREE="$BASE_DIR/repo"
+DIST_DIR="$WORK_TREE/dist"
+STAGE_DIR="$WORK_TREE/dist.new"
+OLD_DIR="$WORK_TREE/dist.old"
+DEPS_STAMP="$WORK_TREE/.deps.sha256"
+LOCK_FILE="$BARE_REPO/.deploy.lock"
+BACKUP_SCRIPT="$WORK_TREE/deploy/backup.sh"
+TARGET_REF="refs/heads/main"
+
+# Only deploy when refs/heads/main is updated (ignore deletes and other refs).
+DEPLOY_REV=""
+ZERO_REV="0000000000000000000000000000000000000000"
+while read -r _oldrev newrev refname; do
+  if [ "$refname" = "$TARGET_REF" ] && [ "$newrev" != "$ZERO_REV" ]; then
+    DEPLOY_REV="$newrev"
+  fi
+done
+
+if [ -z "$DEPLOY_REV" ]; then
+  echo "[deploy] Skipping: push did not update $TARGET_REF"
+  exit 0
+fi
+
+# Never inherit bare-repo git variables into work-tree or npm commands.
+unset GIT_DIR GIT_WORK_TREE
+
+SWAPPED=0
+cleanup() {
+  rc=$?
+  if [ -d "$STAGE_DIR" ]; then
+    rm -rf "$STAGE_DIR"
+  fi
+  if [ "$SWAPPED" -eq 0 ] && [ ! -d "$DIST_DIR" ] && [ -d "$OLD_DIR" ]; then
+    mv "$OLD_DIR" "$DIST_DIR" || true
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "[deploy] Failed (exit $rc)" >&2
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Serialize concurrent deploys.
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "[deploy] Another deploy is already running (lock: $LOCK_FILE)" >&2
+  exit 1
+fi
+
+echo "[deploy] Deploying $BOT_NAME ($DEPLOY_REV) from $TARGET_REF"
+
+if [ -f "$BACKUP_SCRIPT" ]; then
+  echo "[deploy] Running pre-deploy backup"
+  /bin/sh "$BACKUP_SCRIPT" 9>&-
+fi
+
+if [ ! -d "$WORK_TREE/.git" ]; then
+  echo "[deploy] Initializing work tree at $WORK_TREE"
+  git clone -b main "$BARE_REPO" "$WORK_TREE"
+else
+  git -C "$WORK_TREE" fetch --prune origin main
+  git -C "$WORK_TREE" reset --hard origin/main
+  git -C "$WORK_TREE" clean -fd -e node_modules -e dist -e dist.new -e dist.old -e .deps.sha256
+fi
+
+cd "$WORK_TREE"
+
+NEW_DEPS_HASH="$(sha256sum package.json package-lock.json)"
+OLD_DEPS_HASH=""
+if [ -f "$DEPS_STAMP" ]; then
+  OLD_DEPS_HASH="$(cat "$DEPS_STAMP")"
+fi
+
+if [ ! -d "$WORK_TREE/node_modules" ] || [ "$NEW_DEPS_HASH" != "$OLD_DEPS_HASH" ]; then
+  echo "[deploy] Installing dependencies (npm ci)"
+  npm ci --no-audit --no-fund
+  printf '%s\n' "$NEW_DEPS_HASH" > "$DEPS_STAMP"
+else
+  echo "[deploy] Dependencies unchanged; skipping npm ci"
+fi
+
+echo "[deploy] Building staged output"
+rm -rf "$STAGE_DIR" "$OLD_DIR"
+"$WORK_TREE/node_modules/.bin/tsc" --outDir "$STAGE_DIR"
+
+if [ ! -f "$STAGE_DIR/index.js" ]; then
+  echo "[deploy] Build missing $STAGE_DIR/index.js" >&2
+  exit 1
+fi
+
+chgrp -R "$BOT_GROUP" "$WORK_TREE" 2>/dev/null || true
+chmod -R g+rX,o-rwx "$STAGE_DIR"
+
+if [ -d "$DIST_DIR" ]; then
+  mv "$DIST_DIR" "$OLD_DIR"
+fi
+mv "$STAGE_DIR" "$DIST_DIR"
+SWAPPED=1
+rm -rf "$OLD_DIR"
+
+echo "[deploy] Restarting $BOT_NAME"
+sudo -n /sbin/rc-service "$BOT_NAME" restart 9>&-
+sudo -n /sbin/rc-service "$BOT_NAME" status 9>&-
+echo "[deploy] Done"

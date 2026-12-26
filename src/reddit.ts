@@ -30,6 +30,9 @@ export interface RedditPost {
  */
 const ARCTIC_SHIFT_URL = 'https://arctic-shift.photon-reddit.com/api/posts/search';
 const ARCTIC_SHIFT_BY_ID_URL = 'https://arctic-shift.photon-reddit.com/api/posts/ids';
+const MEME_API_URL = 'https://meme-api.com/gimme';
+const MEME_API_COUNT = 50;
+const REDDIT_SHORT_LINK_ID = /redd\.it\/([A-Za-z0-9]+)/i;
 
 /** How many posts to ask for per request (Arctic Shift allows up to 100). */
 const POSTS_PER_REQUEST = 100;
@@ -46,6 +49,12 @@ const SEARCH_FIELDS =
 
 /** How many times to retry when the archive API has a network problem. */
 const MAX_TRIES = 3;
+
+/** Request timeout for upstream post APIs. */
+const API_TIMEOUT_MS = 10_000;
+
+/** Maximum legitimate redirects to follow before aborting. */
+const MAX_REDIRECTS = 5;
 
 // Identify the bot to the API. Change the username part if you like.
 const USER_AGENT = 'foxey-discord-bot/1.0 (by /u/your_reddit_name)';
@@ -115,34 +124,148 @@ function shuffle<T>(items: T[]): T[] {
   return result;
 }
 
-/** Calls the archive API, retrying a few times if the network fails. */
+class NonRetryableError extends Error {}
+
+/** Fetches JSON while rejecting redirect loops immediately instead of looping. */
+async function fetchJsonWithRedirects(url: string): Promise<any> {
+  const visited = new Set<string>();
+  let currentUrl = url;
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    visited.add(currentUrl);
+
+    const response = await fetch(currentUrl, {
+      headers: { 'User-Agent': USER_AGENT },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      await response.body?.cancel().catch(() => {});
+      const location = response.headers.get('location');
+
+      if (!location) {
+        throw new NonRetryableError(
+          `Arctic Shift returned ${response.status} without a Location header`
+        );
+      }
+
+      const nextUrl = new URL(location, currentUrl).href;
+
+      if (visited.has(nextUrl)) {
+        throw new NonRetryableError(
+          `Arctic Shift redirect loop (HTTP ${response.status})`
+        );
+      }
+
+      if (hop === MAX_REDIRECTS) {
+        throw new NonRetryableError(
+          `Arctic Shift exceeded ${MAX_REDIRECTS} redirects`
+        );
+      }
+
+      currentUrl = nextUrl;
+      continue;
+    }
+
+    if (!response.ok) {
+      throw new Error(`Arctic Shift responded with ${response.status}`);
+    }
+
+    const json: any = await response.json();
+
+    if (json.error) {
+      throw new Error(`Arctic Shift error: ${json.error}`);
+    }
+
+    return json;
+  }
+
+  throw new NonRetryableError(
+    `Arctic Shift exceeded ${MAX_REDIRECTS} redirects`
+  );
+}
+
+/** Calls the archive API, retrying transient failures and failing fast on redirect loops. */
 async function fetchArcticShift(url: string): Promise<any> {
   let lastError: unknown;
 
   for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
     try {
-      const response = await fetch(url, {
-        headers: { 'User-Agent': USER_AGENT },
-      });
-
-      if (!response.ok) {
-        throw new Error(`Arctic Shift responded with ${response.status}`);
-      }
-
-      const json: any = await response.json();
-
-      if (json.error) {
-        throw new Error(`Arctic Shift error: ${json.error}`);
-      }
-
-      return json;
+      return await fetchJsonWithRedirects(url);
     } catch (error) {
+      if (error instanceof NonRetryableError) {
+        logger.error(error.message);
+        throw error;
+      }
+
       lastError = error;
       logger.error(`Attempt ${attempt}/${MAX_TRIES} failed`, error);
 
       if (attempt < MAX_TRIES) {
         // Small pause before retrying, so we don't hammer the API.
         await sleep(1000);
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+/** Fallback source of live Reddit posts when Arctic Shift is unavailable. */
+async function fetchMemeApiPosts(subreddit: string): Promise<any[]> {
+  const url = `${MEME_API_URL}/${encodeURIComponent(subreddit)}/${MEME_API_COUNT}`;
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const response = await fetch(url, {
+        headers: { 'User-Agent': USER_AGENT },
+        signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      });
+
+      if (response.status === 404) {
+        return [];
+      }
+
+      if (!response.ok) {
+        throw new Error(`meme-api responded with ${response.status}`);
+      }
+
+      const json: any = await response.json();
+      const items: any[] = Array.isArray(json.memes)
+        ? json.memes
+        : json && typeof json === 'object' && json.postLink
+          ? [json]
+          : [];
+
+      const posts: any[] = [];
+      for (const item of items) {
+        const match =
+          typeof item?.postLink === 'string'
+            ? REDDIT_SHORT_LINK_ID.exec(item.postLink)
+            : null;
+        if (!match) continue;
+
+        const id = match[1];
+        const postSubreddit = String(item.subreddit ?? subreddit);
+
+        posts.push({
+          id,
+          title: String(item.title ?? ''),
+          author: String(item.author ?? '[deleted]'),
+          subreddit: postSubreddit,
+          permalink: `https://www.reddit.com/r/${postSubreddit}/comments/${id}`,
+          url: item.url,
+          score: Number(item.ups ?? 0),
+        });
+      }
+
+      return posts;
+    } catch (error) {
+      lastError = error;
+      if (attempt < 2) {
+        await sleep(500);
       }
     }
   }
@@ -313,25 +436,33 @@ export async function checkArchiveHealth(): Promise<{
   }
 }
 
-/** Checks whether a subreddit has recent image posts in the archive. */
+/** Checks whether a subreddit has recent image posts in the archive (or fallback API). */
 export async function getSubredditSummary(
   subreddit: string
 ): Promise<SubredditSummary | null> {
+  let rawPosts: any[];
+
   try {
     const json = await fetchArcticShift(
       `${ARCTIC_SHIFT_URL}?subreddit=${encodeURIComponent(subreddit)}` +
         `&limit=${POSTS_PER_REQUEST}&sort=desc&fields=${SEARCH_FIELDS}`
     );
-    const rawPosts = Array.isArray(json.data) ? json.data : [];
-    const imagePosts = rawPosts
-      .map(toRedditPost)
-      .filter((post: RedditPost | null) => post !== null).length;
-
-    return { checked: rawPosts.length, imagePosts };
-  } catch (error) {
-    logger.error('Could not fetch subreddit info', error);
-    return null;
+    rawPosts = Array.isArray(json.data) ? json.data : [];
+  } catch {
+    try {
+      logger.info('Arctic Shift unavailable; falling back to meme-api.com');
+      rawPosts = await fetchMemeApiPosts(subreddit);
+    } catch (error) {
+      logger.error('Could not fetch subreddit info', error);
+      return null;
+    }
   }
+
+  const imagePosts = rawPosts
+    .map(toRedditPost)
+    .filter((post: RedditPost | null) => post !== null).length;
+
+  return { checked: rawPosts.length, imagePosts };
 }
 
 /** Fetches one post by its Reddit ID. Returns null if missing or not a still image. */
@@ -364,10 +495,15 @@ async function getRandomPostMatching(
 
   try {
     rawPosts = await fetchRecentPosts(subreddit);
-  } catch (error) {
-    logger.error('Could not fetch posts', error);
-    recordPostFetchFailure();
-    return null;
+  } catch {
+    try {
+      logger.info('Arctic Shift unavailable; falling back to meme-api.com');
+      rawPosts = await fetchMemeApiPosts(subreddit);
+    } catch (error) {
+      logger.error('Could not fetch posts', error);
+      recordPostFetchFailure();
+      return null;
+    }
   }
 
   const candidates = rawPosts

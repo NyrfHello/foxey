@@ -1,0 +1,50 @@
+#!/bin/sh
+set -eu
+
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
+
+SERVER="root@100.70.227.99"
+BOT_NAME="foxy"
+LOCAL_REPO="/home/nyrfhello/Projects/redgrep"
+
+cmd="${1:-status}"
+if [ "$#" -gt 0 ]; then
+  shift
+fi
+
+case "$cmd" in
+  status|start|stop|restart)
+    exec ssh "$SERVER" "rc-service $BOT_NAME $cmd"
+    ;;
+  logs)
+    if [ "${1:-}" = "-f" ]; then
+      exec ssh "$SERVER" "tail -f /var/log/$BOT_NAME.log"
+    fi
+    lines="${1:-100}"
+    case "$lines" in
+      ''|*[!0-9]*)
+        echo "Usage: $BOT_NAME logs [-f|<lines>]" >&2
+        exit 1
+        ;;
+    esac
+    exec ssh "$SERVER" "tail -n $lines /var/log/$BOT_NAME.log"
+    ;;
+  backup)
+    exec ssh "$SERVER" "/bin/sh /srv/$BOT_NAME/repo/deploy/backup.sh"
+    ;;
+  deploy)
+    exec git -C "$LOCAL_REPO" push server main
+    ;;
+  health)
+    exec ssh "$SERVER" "rc-service $BOT_NAME status; free -h; echo EXT4_ERRORS=\$(dmesg | grep -c 'EXT4-fs error' || true)"
+    ;;
+  help|-h|--help)
+    echo "Usage: $BOT_NAME {status|start|stop|restart|logs [-f|N]|backup|deploy|health}"
+    ;;
+  *)
+    echo "Unknown command: $cmd" >&2
+    echo "Usage: $BOT_NAME {status|start|stop|restart|logs [-f|N]|backup|deploy|health}" >&2
+    exit 1
+    ;;
+esac
