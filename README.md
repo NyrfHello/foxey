@@ -39,10 +39,10 @@ No Reddit API key is required: posts come from the free
    Run `/ping` to verify it is online, `/post` to send a post from your pool,
    or `/randompost subreddit:<name>` to fetch from any subreddit.
 
-## Commands (40 total)
+## Commands (42 total)
 
-- **Posting (10):** `/post`, `/randompost`, `/randomfrom`, `/r`, `/searchpost`,
-  `/postfrom`, `/shuffle`, `/postid`, `/preview`, `/lastpost`.
+- **Posting (12):** `/post`, `/randompost`, `/randomfrom`, `/r`, `/p`, `/d`,
+  `/searchpost`, `/postfrom`, `/shuffle`, `/postid`, `/preview`, `/lastpost`.
 - **Info (18):** `/ping`, `/version`, `/uptime`, `/health`, `/nextpost`,
   `/subreddits`, `/subredditinfo`, `/about`, `/sources`, `/changelog`,
   `/invite`, `/status`, `/logs`, `/errors`, `/commandstats`, `/poststats`,
@@ -87,7 +87,9 @@ src/
 ├── version.ts                    # Bot version shown by /version
 ├── settings.ts                   # Saved settings (data/settings.json)
 ├── stats.ts                      # Anonymous aggregate counters (data/stats.json)
-├── reddit.ts                     # Arctic Shift API client and image checks
+├── reddit.ts                     # Arctic Shift API client + meme-api fallback
+├── pixiv.ts                      # Pixiv artwork search, cache, and multi-page loader
+├── danbooru.ts                   # Danbooru character search (SFW + 18+)
 ├── poster.ts                     # Components V2 card builder and sender
 ├── scheduler.ts                  # node-cron scheduler for automated posts
 ├── utils/
@@ -102,7 +104,7 @@ src/
     └── commands/
         ├── index.ts              # Registered command list
         ├── guards.ts             # Shared admin/DM settings guard
-        ├── posts/                # 10 Reddit posting commands
+        ├── posts/                # 12 posting commands (Reddit, Pixiv, Danbooru)
         ├── info/                 # 18 info and stats commands
         ├── settings/             # 11 settings commands (JavaScript)
         └── testing/              # testpost.js
