@@ -9,6 +9,8 @@ const pixivDispatcher = new Agent({
   autoSelectFamilyAttemptTimeout: 1000,
 });
 
+export type PixivSort = 'newest' | 'popular';
+
 export interface PixivPost {
   id: string;
   title: string;
@@ -18,15 +20,23 @@ export interface PixivPost {
   likes: number;
   bookmarks: number;
   isNsfw: boolean;
+  page: number;
+  pageCount: number;
   imageBuffer: Buffer;
   filename: string;
+}
+
+export interface PixivSearchOptions {
+  avoidPostId?: string;
+  sort?: PixivSort;
+  hideAi?: boolean;
 }
 
 const PIXIV_SEARCH_URL = 'https://www.pixiv.net/ajax/search/artworks';
 const PIXIV_ILLUST_URL = 'https://www.pixiv.net/ajax/illust';
 const PIXIV_REFERER = 'https://www.pixiv.net/';
-const USER_AGENT = 'foxey-discord-bot/1.0';
 const PIXIV_PROXY_HOST = 'i.pixiv.cat';
+const USER_AGENT = 'foxey-discord-bot/1.0';
 const API_TIMEOUT_MS = 10_000;
 const MIRROR_IMAGE_TIMEOUT_MS = 10_000;
 const FALLBACK_IMAGE_TIMEOUT_MS = 8_000;
@@ -35,10 +45,20 @@ const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_REMEMBERED_IDS = 500;
 const MAX_SEARCH_PAGE = 50;
 const PAGE_SIZE = 60;
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const MAX_SEARCH_CACHE_ENTRIES = 100;
 const COOKIE_COOLDOWN_MS = 60 * 60 * 1000;
+
+interface SearchCacheEntry {
+  items: any[];
+  popular: any[];
+  total: number;
+  fetchedAt: number;
+}
 
 let cookieBlockedUntil = 0;
 const recentPixivIds = new Set<string>();
+const searchCache = new Map<string, SearchCacheEntry>();
 
 function shouldSendPixivCookie(): boolean {
   const session = config.pixivSessionId;
@@ -157,10 +177,19 @@ function toProxyImageUrl(url: string): string | null {
   return parsed.href;
 }
 
+function replacePageIndex(url: string, page: number): string {
+  return url.replace(/_p\d+(_|\.)/, `_p${page}$1`);
+}
+
 async function fetchPixivImage(
   id: string,
+  page: number,
   url: string,
-  options: { allowHost: 'i.pximg.net' | 'i.pixiv.cat'; sendReferer: boolean; timeoutMs: number }
+  options: {
+    allowHost: 'i.pximg.net' | 'i.pixiv.cat';
+    sendReferer: boolean;
+    timeoutMs: number;
+  }
 ): Promise<{ buffer: Buffer; filename: string } | null> {
   try {
     const parsed = new URL(url);
@@ -206,14 +235,15 @@ async function fetchPixivImage(
     return null;
   }
 
-  return { buffer, filename: `pixiv-${id}.${ext}` };
+  return { buffer, filename: `pixiv-${id}-p${page}.${ext}` };
 }
 
 async function fetchPixivIllust(
   id: string,
-  avoidPostId?: string
+  page = 0,
+  options: { avoidPostId?: string; hideAi?: boolean } = {}
 ): Promise<PixivPost | null> {
-  if (avoidPostId && id === avoidPostId) {
+  if (options.avoidPostId && id === options.avoidPostId) {
     return null;
   }
 
@@ -237,8 +267,20 @@ async function fetchPixivIllust(
     return null;
   }
 
-  const regularUrl = body.urls?.regular;
-  const smallUrl = body.urls?.small;
+  if (options.hideAi && Number(body.aiType) === 2) {
+    return null;
+  }
+
+  const pageCount = Math.max(1, Number(body.pageCount ?? 1));
+  const safePage = Math.max(0, Math.min(page, pageCount - 1));
+  const regularUrl =
+    typeof body.urls?.regular === 'string'
+      ? replacePageIndex(body.urls.regular, safePage)
+      : null;
+  const smallUrl =
+    typeof body.urls?.small === 'string'
+      ? replacePageIndex(body.urls.small, safePage)
+      : null;
 
   // Always upload bytes directly to Discord as an attachment (Discord's media
   // proxy can fail to load external Pixiv mirror URLs). Download high-res
@@ -246,10 +288,10 @@ async function fetchPixivIllust(
   // directly from i.pximg.net.
   let image: { buffer: Buffer; filename: string } | null = null;
 
-  if (typeof regularUrl === 'string') {
+  if (regularUrl) {
     const proxyUrl = toProxyImageUrl(regularUrl);
     if (proxyUrl) {
-      image = await fetchPixivImage(id, proxyUrl, {
+      image = await fetchPixivImage(id, safePage, proxyUrl, {
         allowHost: PIXIV_PROXY_HOST,
         sendReferer: false,
         timeoutMs: MIRROR_IMAGE_TIMEOUT_MS,
@@ -257,8 +299,8 @@ async function fetchPixivIllust(
     }
   }
 
-  if (!image && typeof smallUrl === 'string') {
-    image = await fetchPixivImage(id, smallUrl, {
+  if (!image && smallUrl) {
+    image = await fetchPixivImage(id, safePage, smallUrl, {
       allowHost: 'i.pximg.net',
       sendReferer: true,
       timeoutMs: FALLBACK_IMAGE_TIMEOUT_MS,
@@ -278,15 +320,34 @@ async function fetchPixivIllust(
     likes: Number(body.likeCount ?? 0),
     bookmarks: Number(body.bookmarkCount ?? 0),
     isNsfw: Number(body.xRestrict) >= 1,
+    page: safePage,
+    pageCount,
     imageBuffer: image.buffer,
     filename: image.filename,
   };
 }
 
+/** Fetches a specific page of an existing multi-page Pixiv artwork. */
+export async function getPixivArtworkPage(
+  id: string,
+  page: number
+): Promise<PixivPost | null> {
+  if (!/^[0-9]+$/.test(id)) {
+    return null;
+  }
+  return fetchPixivIllust(id, page);
+}
+
 async function fetchSearchPage(
   encodedQuery: string,
   page: number
-): Promise<{ items: any[]; total: number }> {
+): Promise<SearchCacheEntry> {
+  const cacheKey = `${encodedQuery.toLowerCase()}|${page}`;
+  const cached = searchCache.get(cacheKey);
+  if (cached && Date.now() - cached.fetchedAt < SEARCH_CACHE_TTL_MS) {
+    return cached;
+  }
+
   const url =
     `${PIXIV_SEARCH_URL}/${encodedQuery}` +
     `?word=${encodedQuery}&order=date_d&mode=all&p=${page}&s_mode=s_tag&type=all`;
@@ -299,38 +360,83 @@ async function fetchSearchPage(
   const items: any[] = Array.isArray(json.body?.illustManga?.data)
     ? json.body.illustManga.data
     : [];
+  const popularRecent: any[] = Array.isArray(json.body?.popular?.recent)
+    ? json.body.popular.recent
+    : [];
+  const popularPermanent: any[] = Array.isArray(json.body?.popular?.permanent)
+    ? json.body.popular.permanent
+    : [];
+  const popular = [...popularRecent, ...popularPermanent];
   const total = Number(json.body?.illustManga?.total ?? items.length);
-  return { items, total };
+
+  const entry: SearchCacheEntry = {
+    items,
+    popular,
+    total,
+    fetchedAt: Date.now(),
+  };
+
+  searchCache.delete(cacheKey);
+  searchCache.set(cacheKey, entry);
+  if (searchCache.size > MAX_SEARCH_CACHE_ENTRIES) {
+    const oldestKey = searchCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      searchCache.delete(oldestKey);
+    }
+  }
+
+  return entry;
 }
 
-function filterPixivPool(rawList: any[], avoidPostId?: string): any[] {
+function filterPixivPool(
+  rawList: any[],
+  avoidPostId?: string,
+  hideAi = false
+): any[] {
+  const seen = new Set<string>();
   return rawList.filter((item) => {
     const id = typeof item?.id === 'string' ? item.id : '';
-    return (
-      /^[0-9]+$/.test(id) &&
-      Number(item.illustType) !== 2 &&
-      (!avoidPostId || id !== avoidPostId)
-    );
+    if (
+      !/^[0-9]+$/.test(id) ||
+      seen.has(id) ||
+      Number(item.illustType) === 2 ||
+      (hideAi && Number(item.aiType) === 2) ||
+      (avoidPostId && id === avoidPostId)
+    ) {
+      return false;
+    }
+    seen.add(id);
+    return true;
   });
 }
 
 /**
  * Searches Pixiv for any still artwork (SFW, plus R-18/R-18G when Pixiv
- * accepts PIXIV_PHPSESSID). If Cloudflare rejects the web cookie with HTTP 403,
- * falls back automatically to unauthenticated SFW search.
+ * accepts PIXIV_PHPSESSID). Caches search pages for 5m so shuffles skip the
+ * search call, supports popular sorting from body.popular, and supports hideAi.
  */
 export async function getRandomPixivPost(
   query: string,
-  avoidPostId?: string
+  options: PixivSearchOptions = {}
 ): Promise<PixivPost | null> {
   const trimmed = query.trim();
   if (!trimmed) {
     return null;
   }
 
+  const { avoidPostId, sort = 'newest', hideAi = false } = options;
   const encoded = encodeURIComponent(trimmed);
   const firstPage = await fetchSearchPage(encoded, 1);
-  let pool = filterPixivPool(firstPage.items, avoidPostId);
+
+  const sourceList =
+    sort === 'popular' && firstPage.popular.length > 0
+      ? firstPage.popular
+      : firstPage.items;
+  let pool = filterPixivPool(sourceList, avoidPostId, hideAi);
+
+  if (pool.length === 0 && sort === 'popular' && firstPage.items.length > 0) {
+    pool = filterPixivPool(firstPage.items, avoidPostId, hideAi);
+  }
 
   if (pool.length === 0) {
     return null;
@@ -343,11 +449,11 @@ export async function getRandomPixivPost(
     MAX_SEARCH_PAGE,
     Math.ceil(firstPage.total / PAGE_SIZE)
   );
-  if (fresh.length === 0 && maxPage > 1) {
+  if (fresh.length === 0 && sort === 'newest' && maxPage > 1) {
     const nextPage = 2 + Math.floor(Math.random() * (maxPage - 1));
     try {
       const extraPage = await fetchSearchPage(encoded, nextPage);
-      const extraPool = filterPixivPool(extraPage.items, avoidPostId);
+      const extraPool = filterPixivPool(extraPage.items, avoidPostId, hideAi);
       if (extraPool.length > 0) {
         pool = extraPool;
         fresh = pool.filter((item) => !recentPixivIds.has(item.id));
@@ -370,7 +476,7 @@ export async function getRandomPixivPost(
 
   for (const item of candidates) {
     try {
-      const post = await fetchPixivIllust(item.id, avoidPostId);
+      const post = await fetchPixivIllust(item.id, 0, { avoidPostId, hideAi });
       if (post) {
         rememberPixivId(post.id);
         return post;
