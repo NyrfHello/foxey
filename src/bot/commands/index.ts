@@ -5,6 +5,7 @@ import type {
 } from 'discord.js';
 
 // Posting commands
+import { dCommand } from './posts/d.js';
 import { lastPostCommand } from './posts/lastpost.js';
 import { pCommand } from './posts/p.js';
 import { postCommand } from './posts/post.js';
@@ -76,6 +77,7 @@ export const commands: Command[] = [
   randomFromCommand,
   rCommand,
   pCommand,
+  dCommand,
   searchPostCommand,
   postFromCommand,
   shuffleCommand,
