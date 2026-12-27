@@ -7,7 +7,11 @@ import { handleDeleteCardButton } from '../../poster.js';
 import { recordCommandUse, recordError } from '../../stats.js';
 import { commandMap } from '../commands/index.js';
 import { handleHelpButton } from '../commands/info/help.js';
-import { handlePixivShuffleButton } from '../commands/posts/p.js';
+import { handleDanbooruShuffleButton } from '../commands/posts/d.js';
+import {
+  handlePixivPageButton,
+  handlePixivShuffleButton,
+} from '../commands/posts/p.js';
 import { handleShuffleButton } from '../commands/posts/shuffle.js';
 import { logger } from '../../utils/logger.js';
 
@@ -70,6 +74,35 @@ export async function handleInteractionCreate(
         if (!isExpiredInteractionError(error)) {
           logger.error('Pixiv shuffle button failed', error);
           recordError('Pixiv shuffle button failed');
+          if (interaction.deferred && !interaction.replied) {
+            await interaction
+              .editReply('Something went wrong while shuffling.')
+              .catch(() => {});
+          }
+        }
+      }
+      return;
+    }
+
+    if (interaction.customId.startsWith('pixivpage:')) {
+      try {
+        await handlePixivPageButton(interaction);
+      } catch (error) {
+        if (!isExpiredInteractionError(error)) {
+          logger.error('Pixiv page button failed', error);
+          recordError('Pixiv page button failed');
+        }
+      }
+      return;
+    }
+
+    if (interaction.customId.startsWith('danbooru:')) {
+      try {
+        await handleDanbooruShuffleButton(interaction);
+      } catch (error) {
+        if (!isExpiredInteractionError(error)) {
+          logger.error('Danbooru shuffle button failed', error);
+          recordError('Danbooru shuffle button failed');
           if (interaction.deferred && !interaction.replied) {
             await interaction
               .editReply('Something went wrong while shuffling.')
