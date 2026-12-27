@@ -18,16 +18,21 @@ export interface PixivPost {
   likes: number;
   bookmarks: number;
   isNsfw: boolean;
-  imageBuffer: Buffer;
-  filename: string;
+  /** Direct proxy URL (preferred, fast) when available. */
+  imageUrl?: string;
+  /** Attached image fallback when the mirror is unreachable. */
+  imageBuffer?: Buffer;
+  filename?: string;
 }
 
 const PIXIV_SEARCH_URL = 'https://www.pixiv.net/ajax/search/artworks';
 const PIXIV_ILLUST_URL = 'https://www.pixiv.net/ajax/illust';
 const PIXIV_REFERER = 'https://www.pixiv.net/';
 const USER_AGENT = 'foxey-discord-bot/1.0';
+const PIXIV_PROXY_HOST = 'i.pixiv.cat';
 const API_TIMEOUT_MS = 10_000;
-const IMAGE_TIMEOUT_MS = 15_000;
+const PROXY_CHECK_TIMEOUT_MS = 5_000;
+const IMAGE_TIMEOUT_MS = 8_000;
 const MAX_CANDIDATE_TRIES = 5;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_REMEMBERED_IDS = 500;
@@ -145,6 +150,44 @@ function extensionForContentType(contentType: string): string | null {
   return null;
 }
 
+function toProxyImageUrl(url: string): string | null {
+  if (!isAllowedImageUrl(url)) {
+    return null;
+  }
+
+  const parsed = new URL(url);
+  parsed.hostname = PIXIV_PROXY_HOST;
+  return parsed.href;
+}
+
+async function isProxyImageAvailable(url: string): Promise<boolean> {
+  try {
+    const response = await undiciFetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': USER_AGENT,
+        Range: 'bytes=0-0',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(PROXY_CHECK_TIMEOUT_MS),
+      dispatcher: pixivDispatcher,
+    });
+
+    const contentType = (
+      response.headers.get('content-type') ?? ''
+    ).toLowerCase();
+    await response.body?.cancel().catch(() => {});
+
+    return (
+      response.ok &&
+      contentType.startsWith('image/') &&
+      !contentType.startsWith('image/gif')
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function fetchPixivImage(
   id: string,
   url: string
@@ -217,14 +260,40 @@ async function fetchPixivIllust(
     return null;
   }
 
-  const imageUrl = body.urls?.regular;
-  if (typeof imageUrl !== 'string') {
-    return null;
+  const regularUrl = body.urls?.regular;
+  const smallUrl = body.urls?.small;
+
+  let imageUrl: string | undefined;
+  let imageBuffer: Buffer | undefined;
+  let filename: string | undefined;
+
+  // Prefer the high-res i.pixiv.cat mirror with a header-only check (fast,
+  // zero full-image upload from the server). Fall back to attaching urls.small
+  // directly from i.pximg.net if the mirror fails.
+  if (typeof regularUrl === 'string') {
+    const proxyUrl = toProxyImageUrl(regularUrl);
+    if (proxyUrl && (await isProxyImageAvailable(proxyUrl))) {
+      imageUrl = proxyUrl;
+    }
   }
 
-  const image = await fetchPixivImage(id, imageUrl);
-  if (!image) {
-    return null;
+  if (!imageUrl) {
+    const fallbackUrl =
+      typeof smallUrl === 'string'
+        ? smallUrl
+        : typeof regularUrl === 'string'
+          ? regularUrl
+          : null;
+    if (!fallbackUrl) {
+      return null;
+    }
+
+    const image = await fetchPixivImage(id, fallbackUrl);
+    if (!image) {
+      return null;
+    }
+    imageBuffer = image.buffer;
+    filename = image.filename;
   }
 
   return {
@@ -236,8 +305,9 @@ async function fetchPixivIllust(
     likes: Number(body.likeCount ?? 0),
     bookmarks: Number(body.bookmarkCount ?? 0),
     isNsfw: Number(body.xRestrict) >= 1,
-    imageBuffer: image.buffer,
-    filename: image.filename,
+    imageUrl,
+    imageBuffer,
+    filename,
   };
 }
 

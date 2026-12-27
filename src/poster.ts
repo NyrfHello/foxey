@@ -244,10 +244,10 @@ export async function handleDeleteCardButton(
 export interface PixivMessagePayload {
   flags: MessageFlags.IsComponentsV2;
   components: ContainerBuilder[];
-  files: AttachmentBuilder[];
+  files?: AttachmentBuilder[];
 }
 
-/** Builds a Pixiv Components V2 card with the image attached directly. */
+/** Builds a Pixiv Components V2 card (uses direct mirror URL or attached fallback). */
 export function buildPixivMessage(
   post: PixivPost,
   query: string
@@ -262,11 +262,11 @@ export function buildPixivMessage(
     new TextDisplayBuilder().setContent(`### [${title}](${post.permalink})`)
   );
 
+  const mediaUrl = post.imageUrl ?? `attachment://${post.filename}`;
+
   container.addMediaGalleryComponents(
     new MediaGalleryBuilder().addItems((item) =>
-      item
-        .setURL(`attachment://${post.filename}`)
-        .setDescription(post.title.slice(0, 1024))
+      item.setURL(mediaUrl).setDescription(post.title.slice(0, 1024))
     )
   );
 
@@ -322,11 +322,18 @@ export function buildPixivMessage(
     new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons)
   );
 
-  return {
+  const payload: PixivMessagePayload = {
     flags: MessageFlags.IsComponentsV2,
     components: [container],
-    files: [new AttachmentBuilder(post.imageBuffer, { name: post.filename })],
   };
+
+  if (!post.imageUrl && post.imageBuffer && post.filename) {
+    payload.files = [
+      new AttachmentBuilder(post.imageBuffer, { name: post.filename }),
+    ];
+  }
+
+  return payload;
 }
 
 /** Builds the message for a post: its image in the orange card. */
