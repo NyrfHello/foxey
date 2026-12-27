@@ -15,7 +15,8 @@ import {
   type ButtonInteraction,
   type SendableChannels,
 } from 'discord.js';
-import type { PixivPost } from './pixiv.js';
+import type { DanbooruPost, DanbooruRatingFilter } from './danbooru.js';
+import type { PixivPost, PixivSort } from './pixiv.js';
 import { settings } from './settings.js';
 import { recordPostSent } from './stats.js';
 import { logger } from './utils/logger.js';
@@ -26,12 +27,11 @@ import {
 } from './reddit.js';
 
 /**
- * IDs of posts we already sent. Used to avoid posting the same meme twice.
- * This lives in memory, so it resets when the bot restarts. That is fine
- * for a small bot; later you could save this to a file or database.
+ * IDs of posts we already sent, kept strictly in memory (never written to
+ * disk) to preserve privacy. Resets when the bot restarts.
  */
-const recentPostIds = new Set<string>();
 const MAX_REMEMBERED_POSTS = 500;
+const recentPostIds = new Set<string>();
 
 /** The last post sent, kept in memory so /lastpost can show it. */
 export interface LastPostEntry {
@@ -72,7 +72,7 @@ export function getLastPost(channelId: string | null): LastPostEntry | null {
   return lastPostOverall;
 }
 
-/** Adds a post ID to the LRU "already posted" list and keeps it bounded. */
+/** Adds a post ID to the in-memory LRU list and keeps it bounded. */
 function rememberPost(postId: string): void {
   recentPostIds.delete(postId);
   recentPostIds.add(postId);
@@ -247,10 +247,20 @@ export interface PixivMessagePayload {
   files: AttachmentBuilder[];
 }
 
-/** Builds a Pixiv Components V2 card with the image attached directly. */
+export interface PixivCardOptions {
+  sort?: PixivSort;
+  hideAi?: boolean;
+}
+
+function encodePixivFlags(options: PixivCardOptions): number {
+  return (options.sort === 'popular' ? 1 : 0) | (options.hideAi ? 2 : 0);
+}
+
+/** Builds a Pixiv Components V2 card with optional multi-page navigation. */
 export function buildPixivMessage(
   post: PixivPost,
-  query: string
+  query: string,
+  options: PixivCardOptions = {}
 ): PixivMessagePayload {
   const container = new ContainerBuilder().setAccentColor(0x0096fa); // Pixiv blue
 
@@ -284,15 +294,116 @@ export function buildPixivMessage(
   );
 
   const ratingBadge = post.isNsfw ? '18+ • ' : '';
+  const pageBadge =
+    post.pageCount > 1 ? ` • ${post.page + 1}/${post.pageCount}` : '';
 
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(
-      `-# Pixiv • ${ratingBadge}${authorText} • ${formatUpvotes(post.likes)} likes • ${formatUpvotes(post.bookmarks)} bookmarks`
+      `-# Pixiv • ${ratingBadge}${authorText} • ${formatUpvotes(post.likes)} likes • ${formatUpvotes(post.bookmarks)} bookmarks${pageBadge}`
     )
   );
 
   const buttons: ButtonBuilder[] = [];
-  const shuffleId = `pixiv:${post.id}:${query.trim()}`;
+  const flags = encodePixivFlags(options);
+  const shuffleId = `pixiv:${post.id}:${flags}:${query.trim()}`;
+  if (shuffleId.length <= 100) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(shuffleId)
+        .setEmoji('🔀')
+        .setStyle(ButtonStyle.Secondary)
+    );
+  }
+
+  if (post.pageCount > 1) {
+    buttons.push(
+      new ButtonBuilder()
+        .setCustomId(`pixivpage:${post.id}:${post.page - 1}`)
+        .setLabel('◀')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(post.page <= 0),
+      new ButtonBuilder()
+        .setCustomId(`pixivpage:${post.id}:${post.page + 1}`)
+        .setLabel('▶')
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(post.page >= post.pageCount - 1)
+    );
+  }
+
+  if (isValidHttpUrl(post.permalink)) {
+    buttons.push(
+      new ButtonBuilder()
+        .setLabel(post.pageCount > 1 ? 'Pixiv' : 'Open on Pixiv')
+        .setURL(post.permalink)
+        .setStyle(ButtonStyle.Link)
+    );
+  }
+
+  buttons.push(
+    new ButtonBuilder()
+      .setCustomId('card:delete')
+      .setEmoji('🗑️')
+      .setStyle(ButtonStyle.Secondary)
+  );
+
+  container.addActionRowComponents(
+    new ActionRowBuilder<ButtonBuilder>().addComponents(...buttons)
+  );
+
+  return {
+    flags: MessageFlags.IsComponentsV2,
+    components: [container],
+    files: [new AttachmentBuilder(post.imageBuffer, { name: post.filename })],
+  };
+}
+
+function encodeDanbooruRating(rating: DanbooruRatingFilter): string {
+  if (rating === 'sfw') return 's';
+  if (rating === 'nsfw') return 'n';
+  return 'a';
+}
+
+/** Builds a Danbooru Components V2 card with the image attached directly. */
+export function buildDanbooruMessage(
+  post: DanbooruPost,
+  query: string,
+  rating: DanbooruRatingFilter
+): PixivMessagePayload {
+  const container = new ContainerBuilder().setAccentColor(0x0075f8);
+
+  const label = escapeMarkdown(post.tagLabel.slice(0, 100))
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(`### [${label}](${post.permalink})`)
+  );
+
+  container.addMediaGalleryComponents(
+    new MediaGalleryBuilder().addItems((item) =>
+      item
+        .setURL(`attachment://${post.filename}`)
+        .setDescription(post.tagLabel.slice(0, 1024))
+    )
+  );
+
+  container.addSeparatorComponents(
+    new SeparatorBuilder()
+      .setDivider(true)
+      .setSpacing(SeparatorSpacingSize.Small)
+  );
+
+  const ratingBadge = post.isNsfw ? '18+ • ' : '';
+  const safeArtist = escapeMarkdown(post.artist.slice(0, 60));
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(
+      `-# Danbooru • ${ratingBadge}by ${safeArtist} • ${formatUpvotes(post.score)} score`
+    )
+  );
+
+  const buttons: ButtonBuilder[] = [];
+  const shuffleId = `danbooru:${post.id}:${encodeDanbooruRating(rating)}:${query.trim()}`;
   if (shuffleId.length <= 100) {
     buttons.push(
       new ButtonBuilder()
@@ -305,8 +416,17 @@ export function buildPixivMessage(
   if (isValidHttpUrl(post.permalink)) {
     buttons.push(
       new ButtonBuilder()
-        .setLabel('Open on Pixiv')
+        .setLabel('Danbooru')
         .setURL(post.permalink)
+        .setStyle(ButtonStyle.Link)
+    );
+  }
+
+  if (post.sourceUrl && isValidHttpUrl(post.sourceUrl)) {
+    buttons.push(
+      new ButtonBuilder()
+        .setLabel('Source')
+        .setURL(post.sourceUrl)
         .setStyle(ButtonStyle.Link)
     );
   }
