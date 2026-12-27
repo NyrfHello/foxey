@@ -18,7 +18,8 @@ const commandDetails: Record<string, string> = {
   randompost:
     '`/randompost subreddit:<name>` — sends a random still-image post from any subreddit. Example: `/randompost subreddit:aww` or `r/aww`.',
   r: '`/r subreddit:<name>` — short alias for `/randompost`.',
-  p: '`/p query:<character>` — sends a random Pixiv artwork matching a character or tag (includes 18+ when `PIXIV_PHPSESSID` is configured).',
+  p: '`/p query:<character> [sort:newest|popular] [hide_ai:true|false]` — sends a random Pixiv artwork (cached search, multi-page buttons, includes 18+ when Pixiv accepts `PIXIV_PHPSESSID`).',
+  d: '`/d query:<character> [rating:all|sfw|nsfw]` — sends a random Danbooru artwork (SFW and 18+, no login required).',
   randomfrom:
     '`/randomfrom subreddit:<name>` — same as `/randompost`, for a chosen subreddit.',
   searchpost:
@@ -90,7 +91,8 @@ const HELP_PAGES: string[] = [
     '`/post` — send a random post from a configured subreddit',
     '`/randompost subreddit:<name>` — send a random post from any subreddit',
     '`/r subreddit:<name>` — short alias for `/randompost`',
-    '`/p query:<character>` — random Pixiv illustration',
+    '`/p query:<character> [sort] [hide_ai]` — random Pixiv artwork',
+    '`/d query:<character> [rating]` — random Danbooru artwork (SFW + 18+)',
     '`/randomfrom subreddit:<name>` — same as `/randompost`',
     '`/searchpost subreddit:<name> keyword:<text>` — random matching post',
     '`/postfrom subreddit:<one> subreddit2:<two> ...` — pick from up to 5',
