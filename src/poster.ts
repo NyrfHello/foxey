@@ -31,7 +31,7 @@ import {
  * for a small bot; later you could save this to a file or database.
  */
 const recentPostIds = new Set<string>();
-const MAX_REMEMBERED_POSTS = 100;
+const MAX_REMEMBERED_POSTS = 500;
 
 /** The last post sent, kept in memory so /lastpost can show it. */
 export interface LastPostEntry {
@@ -72,8 +72,9 @@ export function getLastPost(channelId: string | null): LastPostEntry | null {
   return lastPostOverall;
 }
 
-/** Adds a post ID to the "already posted" list and keeps the list small. */
+/** Adds a post ID to the LRU "already posted" list and keeps it bounded. */
 function rememberPost(postId: string): void {
+  recentPostIds.delete(postId);
   recentPostIds.add(postId);
 
   if (recentPostIds.size > MAX_REMEMBERED_POSTS) {

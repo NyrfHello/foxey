@@ -595,13 +595,21 @@ async function getRandomPostMatching(
   }
 
   // Prefer unseen posts first; if a small fallback pool has been exhausted,
-  // allow older seen posts (still excluding avoidPostId on shuffle).
+  // pick the least-recently-seen posts first (still excluding avoidPostId).
+  const recencyOrder = new Map<string, number>();
+  let orderIndex = 0;
+  for (const id of recentPostIds) {
+    recencyOrder.set(id, orderIndex++);
+  }
+
   const fresh = matching.filter((post) => !recentPostIds.has(post.id));
-  const stale = matching.filter((post) => recentPostIds.has(post.id));
-  const ordered = [...shuffle(fresh), ...shuffle(stale)].slice(
-    0,
-    MAX_IMAGE_CHECKS
-  );
+  const stale = matching
+    .filter((post) => recentPostIds.has(post.id))
+    .sort(
+      (a, b) =>
+        (recencyOrder.get(a.id) ?? 0) - (recencyOrder.get(b.id) ?? 0)
+    );
+  const ordered = [...shuffle(fresh), ...stale].slice(0, MAX_IMAGE_CHECKS);
 
   for (const post of ordered) {
     if (await isImageAvailable(post.imageUrl)) {

@@ -22,19 +22,6 @@ export interface PixivPost {
   filename: string;
 }
 
-function pixivApiHeaders(): Record<string, string> {
-  const headers: Record<string, string> = {
-    'User-Agent': USER_AGENT,
-    Referer: PIXIV_REFERER,
-  };
-  const session = config.pixivSessionId;
-  // Reject control chars or semicolons to prevent cookie header injection.
-  if (session && !/[\r\n;]/.test(session)) {
-    headers.Cookie = `PHPSESSID=${session}`;
-  }
-  return headers;
-}
-
 const PIXIV_SEARCH_URL = 'https://www.pixiv.net/ajax/search/artworks';
 const PIXIV_ILLUST_URL = 'https://www.pixiv.net/ajax/illust';
 const PIXIV_REFERER = 'https://www.pixiv.net/';
@@ -43,11 +30,75 @@ const API_TIMEOUT_MS = 10_000;
 const IMAGE_TIMEOUT_MS = 15_000;
 const MAX_CANDIDATE_TRIES = 5;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
-const MAX_REMEMBERED_IDS = 100;
+const MAX_REMEMBERED_IDS = 500;
+const MAX_SEARCH_PAGE = 50;
+const PAGE_SIZE = 60;
+const COOKIE_COOLDOWN_MS = 60 * 60 * 1000;
 
+let cookieBlockedUntil = 0;
 const recentPixivIds = new Set<string>();
 
+function shouldSendPixivCookie(): boolean {
+  const session = config.pixivSessionId;
+  return Boolean(
+    session && !/[\r\n;]/.test(session) && Date.now() >= cookieBlockedUntil
+  );
+}
+
+function pixivApiHeaders(includeCookie: boolean): Record<string, string> {
+  const headers: Record<string, string> = {
+    'User-Agent': USER_AGENT,
+    Referer: PIXIV_REFERER,
+  };
+  if (includeCookie) {
+    headers.Cookie = `PHPSESSID=${config.pixivSessionId}`;
+  }
+  return headers;
+}
+
+/**
+ * Fetches JSON from www.pixiv.net. If Cloudflare rejects the web PHPSESSID
+ * cookie with HTTP 403, stops sending it for 1h and retries unauthenticated
+ * (SFW-only) instead of failing every /p request.
+ */
+async function fetchPixivJson(url: string): Promise<any | null> {
+  let useCookie = shouldSendPixivCookie();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await undiciFetch(url, {
+      headers: pixivApiHeaders(useCookie),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      dispatcher: pixivDispatcher,
+    });
+
+    if (response.status === 403 && useCookie) {
+      await response.body?.cancel().catch(() => {});
+      cookieBlockedUntil = Date.now() + COOKIE_COOLDOWN_MS;
+      useCookie = false;
+      logger.info(
+        'Pixiv rejected PHPSESSID cookie (HTTP 403); falling back to unauthenticated SFW search for 1h'
+      );
+      continue;
+    }
+
+    if (response.status === 429) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error('Pixiv responded with 429');
+    }
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Pixiv responded with ${response.status}`);
+    }
+
+    return await response.json();
+  }
+
+  return null;
+}
+
 function rememberPixivId(id: string): void {
+  recentPixivIds.delete(id);
   recentPixivIds.add(id);
 
   if (recentPixivIds.size > MAX_REMEMBERED_IDS) {
@@ -56,6 +107,15 @@ function rememberPixivId(id: string): void {
       recentPixivIds.delete(oldest);
     }
   }
+}
+
+function buildRecencyOrder(ids: Set<string>): Map<string, number> {
+  const order = new Map<string, number>();
+  let index = 0;
+  for (const id of ids) {
+    order.set(id, index++);
+  }
+  return order;
 }
 
 function shuffle<T>(items: T[]): T[] {
@@ -137,23 +197,16 @@ async function fetchPixivIllust(
     return null;
   }
 
-  const response = await undiciFetch(`${PIXIV_ILLUST_URL}/${id}`, {
-    headers: pixivApiHeaders(),
-    signal: AbortSignal.timeout(API_TIMEOUT_MS),
-    dispatcher: pixivDispatcher,
-  });
-
-  if (response.status === 429) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error('Pixiv responded with 429');
-  }
-
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
+  let json: any;
+  try {
+    json = await fetchPixivJson(`${PIXIV_ILLUST_URL}/${id}`);
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('429')) {
+      throw error;
+    }
     return null;
   }
 
-  const json: any = await response.json();
   const body = json?.body;
   if (!body || json.error) {
     return null;
@@ -188,10 +241,41 @@ async function fetchPixivIllust(
   };
 }
 
+async function fetchSearchPage(
+  encodedQuery: string,
+  page: number
+): Promise<{ items: any[]; total: number }> {
+  const url =
+    `${PIXIV_SEARCH_URL}/${encodedQuery}` +
+    `?word=${encodedQuery}&order=date_d&mode=all&p=${page}&s_mode=s_tag&type=all`;
+  const json = await fetchPixivJson(url);
+
+  if (!json || json.error) {
+    throw new Error('Pixiv returned an error payload');
+  }
+
+  const items: any[] = Array.isArray(json.body?.illustManga?.data)
+    ? json.body.illustManga.data
+    : [];
+  const total = Number(json.body?.illustManga?.total ?? items.length);
+  return { items, total };
+}
+
+function filterPixivPool(rawList: any[], avoidPostId?: string): any[] {
+  return rawList.filter((item) => {
+    const id = typeof item?.id === 'string' ? item.id : '';
+    return (
+      /^[0-9]+$/.test(id) &&
+      Number(item.illustType) !== 2 &&
+      (!avoidPostId || id !== avoidPostId)
+    );
+  });
+}
+
 /**
- * Searches Pixiv for any still artwork (SFW, R-18, R-18G, AI, manga page 0)
- * matching a character/tag query. Note: Pixiv itself only returns 18+ results
- * when PIXIV_PHPSESSID is set for an account with R-18 viewing enabled.
+ * Searches Pixiv for any still artwork (SFW, plus R-18/R-18G when Pixiv
+ * accepts PIXIV_PHPSESSID). If Cloudflare rejects the web cookie with HTTP 403,
+ * falls back automatically to unauthenticated SFW search.
  */
 export async function getRandomPixivPost(
   query: string,
@@ -203,49 +287,44 @@ export async function getRandomPixivPost(
   }
 
   const encoded = encodeURIComponent(trimmed);
-  const url =
-    `${PIXIV_SEARCH_URL}/${encoded}` +
-    `?word=${encoded}&order=date_d&mode=all&p=1&s_mode=s_tag&type=all`;
-
-  const response = await undiciFetch(url, {
-    headers: pixivApiHeaders(),
-    signal: AbortSignal.timeout(API_TIMEOUT_MS),
-    dispatcher: pixivDispatcher,
-  });
-
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`Pixiv responded with ${response.status}`);
-  }
-
-  const json: any = await response.json();
-  if (!json || json.error) {
-    throw new Error('Pixiv returned an error payload');
-  }
-
-  const rawList: any[] = Array.isArray(json.body?.illustManga?.data)
-    ? json.body.illustManga.data
-    : [];
-
-  const pool = rawList.filter((item) => {
-    const id = typeof item?.id === 'string' ? item.id : '';
-    return (
-      /^[0-9]+$/.test(id) &&
-      Number(item.illustType) !== 2 &&
-      (!avoidPostId || id !== avoidPostId)
-    );
-  });
+  const firstPage = await fetchSearchPage(encoded, 1);
+  let pool = filterPixivPool(firstPage.items, avoidPostId);
 
   if (pool.length === 0) {
     return null;
   }
 
-  const fresh = pool.filter((item) => !recentPixivIds.has(item.id));
-  const stale = pool.filter((item) => recentPixivIds.has(item.id));
-  const candidates = [...shuffle(fresh), ...shuffle(stale)].slice(
-    0,
-    MAX_CANDIDATE_TRIES
+  let fresh = pool.filter((item) => !recentPixivIds.has(item.id));
+
+  // If page 1 has been exhausted and more pages exist, sample a later page.
+  const maxPage = Math.min(
+    MAX_SEARCH_PAGE,
+    Math.ceil(firstPage.total / PAGE_SIZE)
   );
+  if (fresh.length === 0 && maxPage > 1) {
+    const nextPage = 2 + Math.floor(Math.random() * (maxPage - 1));
+    try {
+      const extraPage = await fetchSearchPage(encoded, nextPage);
+      const extraPool = filterPixivPool(extraPage.items, avoidPostId);
+      if (extraPool.length > 0) {
+        pool = extraPool;
+        fresh = pool.filter((item) => !recentPixivIds.has(item.id));
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('429')) {
+        throw error;
+      }
+    }
+  }
+
+  const recencyOrder = buildRecencyOrder(recentPixivIds);
+  const stale = pool
+    .filter((item) => recentPixivIds.has(item.id))
+    .sort(
+      (a, b) =>
+        (recencyOrder.get(a.id) ?? 0) - (recencyOrder.get(b.id) ?? 0)
+    );
+  const candidates = [...shuffle(fresh), ...stale].slice(0, MAX_CANDIDATE_TRIES);
 
   for (const item of candidates) {
     try {
