@@ -1,27 +1,68 @@
 import {
   ApplicationIntegrationType,
   InteractionContextType,
+  MessageFlags,
   SlashCommandBuilder,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
 } from 'discord.js';
-import { getRandomPixivPost } from '../../../pixiv.js';
-import { buildPixivMessage } from '../../../poster.js';
+import {
+  getPixivArtworkPage,
+  getRandomPixivPost,
+  type PixivSort,
+} from '../../../pixiv.js';
+import { buildPixivMessage, type PixivCardOptions } from '../../../poster.js';
 import { recordPostFetchFailure, recordPostSent } from '../../../stats.js';
 import { logger } from '../../../utils/logger.js';
 
-const PIXIV_BUTTON_ID = /^pixiv:([0-9]+):([\s\S]+)$/;
+const PIXIV_BUTTON_WITH_FLAGS = /^pixiv:([0-9]+):([0-3]):([\s\S]+)$/;
+const PIXIV_BUTTON_LEGACY = /^pixiv:([0-9]+):([\s\S]+)$/;
+const PIXIV_PAGE_BUTTON = /^pixivpage:([0-9]+):(\d+)$/;
+
+function decodePixivFlags(flagChar: string): PixivCardOptions {
+  const bits = Number(flagChar);
+  return {
+    sort: (bits & 1) !== 0 ? 'popular' : 'newest',
+    hideAi: (bits & 2) !== 0,
+  };
+}
+
+function findShuffleMetaFromMessage(interaction: ButtonInteraction): {
+  query: string;
+  options: PixivCardOptions;
+} | null {
+  for (const top of interaction.message.components) {
+    const raw = top.toJSON() as {
+      components?: Array<{ components?: Array<{ custom_id?: string }> }>;
+    };
+    for (const child of raw.components ?? []) {
+      for (const item of child.components ?? []) {
+        const id = item.custom_id;
+        if (!id || !id.startsWith('pixiv:')) continue;
+        const m = PIXIV_BUTTON_WITH_FLAGS.exec(id);
+        if (m) {
+          return { query: m[3], options: decodePixivFlags(m[2]) };
+        }
+        const legacy = PIXIV_BUTTON_LEGACY.exec(id);
+        if (legacy) {
+          return { query: legacy[2], options: {} };
+        }
+      }
+    }
+  }
+  return null;
+}
 
 async function sendPixivResult(
   interaction: ChatInputCommandInteraction | ButtonInteraction,
   query: string,
-  avoidPostId?: string
+  options: PixivCardOptions & { avoidPostId?: string }
 ): Promise<void> {
   await interaction.deferReply();
 
   let post;
   try {
-    post = await getRandomPixivPost(query, avoidPostId);
+    post = await getRandomPixivPost(query, options);
   } catch (error) {
     logger.error('Could not fetch Pixiv posts', error);
     recordPostFetchFailure('Failed to fetch Pixiv post');
@@ -33,39 +74,81 @@ async function sendPixivResult(
 
   if (!post) {
     await interaction.editReply(
-      avoidPostId
+      options.avoidPostId
         ? `Could not find another artwork on Pixiv for \`${query}\`.`
         : `Could not find an artwork on Pixiv for \`${query}\`.`
     );
     return;
   }
 
-  await interaction.editReply(buildPixivMessage(post, query));
+  await interaction.editReply(
+    buildPixivMessage(post, query, {
+      sort: options.sort,
+      hideAi: options.hideAi,
+    })
+  );
   recordPostSent();
 }
 
-/** Handles the Shuffle button on a Pixiv card. */
+/** Handles the Shuffle button on a Pixiv card (supports both current and legacy IDs). */
 export async function handlePixivShuffleButton(
   interaction: ButtonInteraction
 ): Promise<void> {
-  const match = PIXIV_BUTTON_ID.exec(interaction.customId);
+  const modern = PIXIV_BUTTON_WITH_FLAGS.exec(interaction.customId);
+  if (modern) {
+    const [, previousPostId, flagChar, query] = modern;
+    await sendPixivResult(interaction, query, {
+      ...decodePixivFlags(flagChar),
+      avoidPostId: previousPostId,
+    });
+    return;
+  }
+
+  const legacy = PIXIV_BUTTON_LEGACY.exec(interaction.customId);
+  if (legacy) {
+    const [, previousPostId, query] = legacy;
+    await sendPixivResult(interaction, query, { avoidPostId: previousPostId });
+  }
+}
+
+/** Handles the Previous/Next page buttons on a multi-page Pixiv card. */
+export async function handlePixivPageButton(
+  interaction: ButtonInteraction
+): Promise<void> {
+  const match = PIXIV_PAGE_BUTTON.exec(interaction.customId);
   if (!match) {
     return;
   }
 
-  const [, previousPostId, query] = match;
-  await sendPixivResult(interaction, query, previousPostId);
+  const [, id, pageStr] = match;
+  const page = Number(pageStr);
+  const meta = findShuffleMetaFromMessage(interaction);
+
+  await interaction.deferUpdate();
+
+  const post = await getPixivArtworkPage(id, page);
+  if (!post) {
+    await interaction.followUp({
+      content: 'Could not load that page from Pixiv.',
+      flags: MessageFlags.Ephemeral,
+    });
+    return;
+  }
+
+  await interaction.editReply({
+    ...buildPixivMessage(post, meta?.query ?? '', meta?.options ?? {}),
+    attachments: [],
+  });
 }
 
 /**
- * /p <query>
- * Sends a random Pixiv artwork matching a character or tag (all ratings,
- * including 18+ when PIXIV_PHPSESSID is configured).
+ * /p <query> [sort] [hide_ai]
+ * Sends a random Pixiv artwork matching a character or tag.
  */
 export const pCommand = {
   data: new SlashCommandBuilder()
     .setName('p')
-    .setDescription('Send a random Pixiv illustration for a character or tag')
+    .setDescription('Send a random Pixiv artwork for a character or tag')
     .setIntegrationTypes(
       ApplicationIntegrationType.GuildInstall,
       ApplicationIntegrationType.UserInstall
@@ -81,6 +164,22 @@ export const pCommand = {
         .setDescription('Character or tag, e.g. frieren or 初音ミク')
         .setRequired(true)
         .setMaxLength(60)
+    )
+    .addStringOption((option) =>
+      option
+        .setName('sort')
+        .setDescription('Pick from newest or popular artworks (default: newest)')
+        .setRequired(false)
+        .addChoices(
+          { name: 'Newest', value: 'newest' },
+          { name: 'Popular', value: 'popular' }
+        )
+    )
+    .addBooleanOption((option) =>
+      option
+        .setName('hide_ai')
+        .setDescription('Skip AI-generated artworks')
+        .setRequired(false)
     ),
 
   async execute(interaction: ChatInputCommandInteraction): Promise<void> {
@@ -90,6 +189,8 @@ export const pCommand = {
       return;
     }
 
-    await sendPixivResult(interaction, query);
+    const sort = (interaction.options.getString('sort') ?? 'newest') as PixivSort;
+    const hideAi = interaction.options.getBoolean('hide_ai') ?? false;
+    await sendPixivResult(interaction, query, { sort, hideAi });
   },
 };
